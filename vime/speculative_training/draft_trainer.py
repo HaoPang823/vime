@@ -370,10 +370,23 @@ def restored_rollout_id_from_load(args: Namespace, loaded_rollout_id: int | None
     return int(loaded_rollout_id) if is_training_checkpoint else None
 
 
-def _atomic_torch_save(state: dict, path: Path) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    torch.save(state, temporary)
-    os.replace(temporary, path)
+def _atomic_torch_save(state: dict, path: Path, *, link_from: Path | None = None) -> None:
+    # Never overwrite an existing checkpoint in place: latest may share its inode.
+    temporary = path.with_name(f".{path.name}.tmp-{uuid4().hex}")
+    try:
+        if link_from is None:
+            torch.save(state, temporary)
+        else:
+            try:
+                os.link(link_from, temporary)
+            except OSError as exc:
+                logger.warning("Cannot hard-link %s to %s, saving a separate copy: %s", link_from, path, exc)
+                temporary = path.with_name(f".{path.name}.tmp-{uuid4().hex}")
+                torch.save(state, temporary)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 class ExternalDraftTrainer:
@@ -850,9 +863,10 @@ class ExternalDraftTrainer:
         # Keep the round-numbered copy first: the Actor checkpoints on its own
         # schedule, so a crash between the two saves must still leave the Draft
         # version that belongs to the Actor's committed round on disk.
-        _atomic_torch_save(state, draft_checkpoint_for_round(directory, rollout_id))
+        round_path = draft_checkpoint_for_round(directory, rollout_id)
+        _atomic_torch_save(state, round_path)
         final_path = directory / "draft_latest.pt"
-        _atomic_torch_save(state, final_path)
+        _atomic_torch_save(state, final_path, link_from=round_path)
         return str(final_path)
 
     def export_hf_model(self, rollout_id: int) -> str | None:

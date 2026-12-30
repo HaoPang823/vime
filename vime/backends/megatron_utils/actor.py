@@ -381,6 +381,18 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
         for iterator in data_iterator:
             iterator.reset()
 
+    def _new_draft_collector(self, rollout_id: int | None):
+        from vime.speculative_training.feature_collector import DraftFeatureCollector
+
+        if rollout_id is None:
+            raise ValueError("rollout_id is required when collecting external Draft features")
+        return DraftFeatureCollector(
+            self.args,
+            self.model,
+            rollout_id=rollout_id,
+            target_weight_version=str(self.weight_updater.weight_version),
+        )
+
     def compute_log_prob(
         self,
         data_iterator: list[DataIterator],
@@ -391,22 +403,10 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
         collect_draft_features: bool = False,
         rollout_id: int | None = None,
     ) -> dict[str, list[torch.Tensor]]:
-        collector = None
-        if collect_draft_features:
-            if rollout_id is None:
-                raise ValueError("rollout_id is required when collecting external Draft features")
-            from vime.speculative_training.feature_collector import DraftFeatureCollector
-
-            collector = DraftFeatureCollector(
-                self.args,
-                self.model,
-                rollout_id=rollout_id,
-                target_weight_version=str(self.weight_updater.weight_version),
-            )
-
+        collector = self._new_draft_collector(rollout_id) if collect_draft_features else None
         try:
             with timer(f"{store_prefix}log_probs"):
-                return forward_only(
+                result = forward_only(
                     get_log_probs_and_entropy,
                     self.args,
                     self.model,
@@ -416,10 +416,12 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                     use_rollout_top_p_replay=use_rollout_top_p_replay,
                     **({"feature_collector": collector} if collector is not None else {}),
                 )
-        finally:
             if collector is not None:
                 self._draft_feature_payloads.extend(collector.pop_payloads())
                 self._draft_feature_collection_ran = True
+            return result
+        finally:
+            if collector is not None:
                 collector.close()
 
     def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None):
@@ -484,6 +486,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
         )
         self._draft_feature_payloads = []
         self._draft_feature_collection_ran = False
+        collect_in_train = False
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
@@ -528,6 +531,23 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                     and (not self.args.use_routing_replay or self.args.use_rollout_routing_replay)
                     and self.args.advantage_estimator != "gspo"
                 )
+                # With one optimizer step all microbatches see the exported Actor weights.
+                # Keep the eval pass for stochastic layers, custom hooks and deferred forwards.
+                collect_in_train = (
+                    collect_draft_features
+                    and can_reuse_log_probs_in_loss
+                    # Advantages need a probability tensor for the zero-KL template.
+                    and rollout_data.get("rollout_log_probs") is not None
+                    and not self.args.log_correct_samples
+                    and not self.args.use_rollout_entropy
+                    and self.rollout_data_postprocess is None
+                    and not self.args.custom_megatron_before_log_prob_hook_path
+                    and not self.args.custom_megatron_before_train_step_hook_path
+                    and not self.args.hidden_dropout
+                    and not self.args.attention_dropout
+                    and not getattr(self.args, "moe_input_jitter_eps", None)
+                    and not getattr(self.args, "overlap_moe_expert_parallel_comm", False)
+                )
                 if (
                     not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
                 ) and not can_reuse_log_probs_in_loss:
@@ -559,8 +579,8 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                 if self._active_model_tag != "actor":
                     self._switch_model("actor")
 
-            # Reuse the Actor log-prob pass when available. Otherwise collect before the optimizer step.
-            if collect_draft_features and not self._draft_feature_collection_ran:
+            # Only run a dedicated pass if neither Actor forward can supply the features.
+            if collect_draft_features and not collect_in_train and not self._draft_feature_collection_ran:
                 if self._active_model_tag != "actor":
                     self._switch_model("actor")
                 rollout_data.update(
@@ -573,6 +593,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                     )
                 )
             if collect_draft_features:
+                # Both targets must match the pre-update hidden states, even when collected in train().
                 draft_target_head_ref, draft_target_embedding_ref = self._export_draft_targets()
 
             if self.args.compute_advantages_and_returns:
@@ -601,7 +622,8 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
             capture_log_probs = self.args.save_debug_train_data is not None and "log_probs" not in rollout_data
             if capture_log_probs:
                 enable_log_prob_capture()
-            with timer("actor_train"):
+            collection = self._new_draft_collector(rollout_id) if collect_in_train else nullcontext()
+            with collection as collector, timer("actor_train"):
                 train(
                     rollout_id,
                     self.model,
@@ -610,7 +632,11 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                     data_iterator,
                     num_microbatches,
                     global_batch_sizes,
+                    feature_collector=collector,
                 )
+                if collector is not None:
+                    self._draft_feature_payloads.extend(collector.pop_payloads())
+                    self._draft_feature_collection_ran = True
             if capture_log_probs:
                 captured = drain_captured_log_probs()
                 # `captured` is non-empty only on the last PP stage running a loss
