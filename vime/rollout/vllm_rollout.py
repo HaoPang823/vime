@@ -425,7 +425,10 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         prompt_ids, trace_ids = _prepare_trace_replay(args, sample, sampling_params["max_new_tokens"])
         sampling_params["max_new_tokens"] = len(trace_ids)
     else:
-        prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)
+        cached = None
+        if not sample.tokens and not sample.multimodal_inputs and isinstance(sample.prompt, str):
+            cached = getattr(state, "prefetched_ids", {}).get(sample.prompt)
+        prompt_ids = list(cached) if cached is not None else _prepare_prompt_ids(sample, state.tokenizer, state.processor)
         sampling_params["max_new_tokens"] -= sample.response_length
         assert (
             sampling_params["max_new_tokens"] >= 0

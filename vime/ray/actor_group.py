@@ -201,6 +201,17 @@ class RayTrainGroup:
             disk_weight_dir, str(weight_version), resume_generation=resume_generation
         )
 
+    def publish_with_draft(self, rollout_id, inputs):
+        if self._full_disk_weight_update_enabled():
+            raise RuntimeError("Overlap requires distributed full weight transfer")
+        results = ray.get([
+            actor.update_weights.remote(draft_job=(rollout_id, inputs if rank == 0 else None))
+            for rank, actor in enumerate(self._actor_handlers)
+        ])
+        if not results or not isinstance(results[0], dict) or not all(r is True for r in results[1:]):
+            raise RuntimeError("Incomplete Target/Draft publication")
+        return results[0]
+
     def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
         """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""
         if not self._actor_handlers:

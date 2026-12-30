@@ -713,7 +713,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
             self.sleep()
 
     @timer
-    def update_weights(self, *, resume_generation: bool = True) -> bool | None:
+    def update_weights(self, *, resume_generation: bool = True, draft_job=None) -> bool | dict | None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
 
@@ -781,7 +781,14 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                         self._pending_external_draft_version,
                     )
                 try:
-                    self.weight_updater.update_weights(resume_generation=resume_generation)
+                    if draft_job is None:
+                        self.weight_updater.update_weights(resume_generation=resume_generation)
+                    else:
+                        from vime.speculative_training.overlap import DraftJob
+
+                        job = DraftJob(self, *draft_job)
+                        self.weight_updater.update_weights(resume_generation=resume_generation, job=job)
+                        return job.report if dist.get_rank() == 0 else True
                 finally:
                     self._pending_external_draft_weights = None
                     self._pending_external_draft_version = None

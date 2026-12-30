@@ -170,6 +170,51 @@ class RolloutManager:
         """Public wrapper for remote calls from the driver process."""
         return self._get_metrics_router_addr()
 
+    def prefetch_text(self):
+        """Peek without advancing source, sampler RNG, or checkpoint cursors."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from vime.data.data_source import RolloutDataSource
+
+        source = self.data_source
+        if (
+            not isinstance(source, RolloutDataSource)
+            or source.dataset is None
+            or self.args.rollout_function_path != "vime.rollout.vllm_rollout.generate_rollout"
+        ):
+            return
+        from vime.rollout.vllm_rollout import GenerateState
+
+        state = GenerateState(self.args)
+        start = source.sample_offset
+        batch = source.dataset.samples[start : start + self.args.rollout_batch_size]
+        texts = dict.fromkeys(
+            s.prompt for s in batch
+            if isinstance(s.prompt, str) and not s.tokens and not s.multimodal_inputs
+            and "trace_replay" not in (s.metadata or {})
+        )
+        if not hasattr(self, "_text_pool"):
+            self._text_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prompt")
+
+        def encode():
+            t = time.perf_counter()
+            ids = {text: state.tokenizer.encode(text, add_special_tokens=False) for text in texts}
+            return ids, time.perf_counter() - t
+
+        self._text_future = self._text_pool.submit(encode)
+
+    def finish_text_prefetch(self):
+        future = getattr(self, "_text_future", None)
+        if future is None:
+            return {"skipped": True}
+        from vime.rollout.vllm_rollout import GenerateState
+
+        self._text_future = None
+        start = time.perf_counter()
+        cache, elapsed = future.result()
+        GenerateState(self.args).prefetched_ids = cache
+        return {"prompts": len(cache), "encode_s": elapsed, "wait_s": time.perf_counter() - start}
+
     def pause_rollout_admission(self):
         """Stop the distributed producer before engines drain for a weight update."""
         worker = getattr(self.data_source, "consumers", {}).get("fully_async")

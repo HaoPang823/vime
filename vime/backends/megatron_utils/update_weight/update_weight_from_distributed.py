@@ -1,4 +1,6 @@
+import os
 import socket
+import time
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
@@ -131,7 +133,7 @@ class UpdateWeightFromDistributed:
         ]
 
     @torch.no_grad()
-    def update_weights(self, *, resume_generation: bool = True) -> None:
+    def update_weights(self, *, resume_generation: bool = True, job=None) -> None:
         assert self._trainer is not None
         # Bump only once every engine has the new weights; a failure halfway
         # through must leave the version untouched so the next attempt publishes
@@ -167,7 +169,16 @@ class UpdateWeightFromDistributed:
         try:
             client = self._trainer.client
             client.draft = False
-            self._trainer.send_weights()
+            trace = os.getenv("VIME_SEND_TIMERS") == "1" and dist.get_rank() == 0
+            started = time.perf_counter()
+            if job is None:
+                self._trainer.send_weights()
+                if trace:
+                    print(f"VIME_SEND version={next_version} target_s={time.perf_counter()-started:.6f}", flush=True)
+            else:
+                payload, version = job.run(self._trainer.send_weights, get_gloo_group(), self.weight_version)
+                self.set_external_draft_weights(payload, version)
+                external_draft_pending = version is not None
 
             if external_draft_pending:
                 # One full draft round through the trainer: client.draft routes
@@ -176,7 +187,14 @@ class UpdateWeightFromDistributed:
                 try:
                     self._source.draft = True
                     client.draft = True
-                    self._trainer.send_weights()
+                    if job is None:
+                        started = time.perf_counter()
+                        self._trainer.send_weights()
+                        if trace:
+                            elapsed = time.perf_counter() - started
+                            print(f"VIME_SEND version={next_version} draft_s={elapsed:.6f}", flush=True)
+                    else:
+                        job.publish(self._trainer.send_weights)
                 finally:
                     self._source.draft = False
                     client.draft = False

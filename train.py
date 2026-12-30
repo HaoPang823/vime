@@ -1,4 +1,5 @@
 import logging
+import os
 
 import ray
 
@@ -81,20 +82,29 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
         # model/optimizer or this data progress have a durable joint checkpoint.
         ray.get(rollout_manager.training_completed.remote(rollout_id))
 
+        overlap = False
+        actor_save_due = should_run_periodic_action(
+            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+        )
         # Draft stages: train.py only sequences them; interval decisions,
         # snapshot bookkeeping, timing and metric reporting live in
         # DraftTrainingLoop.
         if draft_loop is not None and actor_trains and actor_train_results is not None:
-            draft_loop.collect(rollout_id, actor_train_results)
-            if draft_loop.should_train(rollout_id):
+            overlap = (
+                os.getenv("VIME_DRAFT_OVERLAP") == "1"
+                and not args.offload_train
+                and not release_train
+                and not draft_loop.should_save(rollout_id, actor_save_due)
+                and draft_loop.can_overlap(rollout_id)
+            )
+            if not overlap:
+                draft_loop.collect(rollout_id, actor_train_results)
+            if not overlap and draft_loop.should_train(rollout_id):
                 draft_loop.train(rollout_id)
-            if draft_loop.should_publish(rollout_id):
+            if not overlap and draft_loop.should_publish(rollout_id):
                 draft_loop.prepare_snapshot()
 
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
-        actor_save_due = should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        )
         actor_saving = release_train or actor_save_due
         # Save the Draft BEFORE the Actor commits its checkpoint: a failed Draft
         # save aborts the process while no recoverable Actor checkpoint for this
@@ -115,9 +125,19 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
         offload_train(actor_trains)
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
-        if draft_loop is not None:
-            draft_loop.attach(actor_model)
-        published = actor_model.update_weights()
+        prefetch = None
+        if os.getenv("VIME_PROMPT_PREFETCH") == "1" and rollout_id + 1 < args.num_rollout:
+            prefetch = rollout_manager.prefetch_text.remote()
+        if overlap:
+            draft_loop.publish_overlapped(actor_model, rollout_id, actor_train_results)
+            published = True
+        else:
+            if draft_loop is not None:
+                draft_loop.attach(actor_model)
+            published = actor_model.update_weights()
+        if prefetch is not None:
+            ray.get(prefetch)
+            logging.info("Prompt prefetch: %s", ray.get(rollout_manager.finish_text_prefetch.remote()))
         if published and draft_loop is not None:
             draft_loop.commit_publish(rollout_id)
         if draft_loop is not None:
