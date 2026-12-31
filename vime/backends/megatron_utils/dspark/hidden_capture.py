@@ -24,6 +24,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from vime.utils import accelerator
+
 logger = logging.getLogger(__name__)
 
 
@@ -256,7 +258,7 @@ class HiddenStateCapture:
 
         pp_group = parallel_state.get_pipeline_model_parallel_group()
         last_rank = self.pp_size - 1
-        recv_device = torch.device("cuda", torch.cuda.current_device())
+        recv_device = accelerator.device(accelerator.current_device())
 
         # If this stage has no captured tensors and is not the last stage, return empty
         if not self._captured and not self.is_last_stage:

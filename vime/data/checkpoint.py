@@ -38,6 +38,8 @@ class SourceRestore:
 
 def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager, *, actor_trains):
     """Save training and rollout state, publishing a joint boundary for straw."""
+    if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+        return
     import ray
 
     from vime.ray.training_recovery import training_recovery_enabled

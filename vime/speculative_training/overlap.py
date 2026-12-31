@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.distributed as dist
 
+from vime.utils import accelerator
+
 
 class DraftJob:
     def __init__(self, actor, rollout_id, inputs):
@@ -19,24 +21,34 @@ class DraftJob:
     def _measure(self, name, fn):
         start = time.perf_counter()
         label = "VIME/" + name
-        with torch.cuda.nvtx.range(label) if os.getenv("VIME_NSYS_VERSION") else nullcontext():
+        nvtx = (
+            torch.cuda.nvtx.range(label)
+            if os.getenv("VIME_NSYS_VERSION") and accelerator.device_type() == "cuda"
+            else nullcontext()
+        )
+        with nvtx:
             value = fn()
-        self.report["seconds"][name] = time.perf_counter() - start
+        end = time.perf_counter()
+        if os.getenv("VIME_TRACE_OVERLAP") == "1":
+            print(f"VIME_OVERLAP stage={name} start={start:.6f} end={end:.6f}", flush=True)
+        self.report["seconds"][name] = end - start
         return value
 
     def _produce(self, current_version, device, ready):
         # All Ray dependencies are from completed Actor calls. Never wait for
         # another method on this same Actor, or issue TP collectives here.
         trainer = self.actor.external_draft_trainer
-        if trainer.world_size != 1 or trainer.device_type != "cuda":
-            raise RuntimeError("Draft overlap requires a single CUDA trainer")
+        device_type = accelerator.device_type()
+        if trainer.world_size != 1 or trainer.device_type != device_type:
+            raise RuntimeError(f"Draft overlap requires a single {device_type.upper()} trainer")
         if str(current_version) != self.inputs[2]:
             raise RuntimeError("Stale Draft features")
-        with torch.cuda.device(device), torch.inference_mode(False), torch.enable_grad():
+        acc_module = accelerator.accelerator_module()
+        with acc_module.device(device), torch.inference_mode(False), torch.enable_grad():
             stream = getattr(self.actor, "_draft_stream", None)
             if stream is None:
-                stream = self.actor._draft_stream = torch.cuda.Stream(device=device)
-            with torch.cuda.stream(stream):
+                stream = self.actor._draft_stream = accelerator.new_stream(device=device)
+            with accelerator.stream(stream):
                 stream.wait_event(ready)
                 try:
                     return self._work(trainer)
@@ -57,8 +69,8 @@ class DraftJob:
         return snapshot
 
     def _start(self, pool, version):
-        device = torch.cuda.current_device()
-        ready = torch.cuda.current_stream().record_event()
+        device = accelerator.current_device()
+        ready = accelerator.current_stream().record_event()
         return pool.submit(self._produce, version, device, ready)
 
     def run(self, send_target, group, version):

@@ -1,4 +1,6 @@
 import dataclasses
+import os
+import time
 from argparse import Namespace
 from collections.abc import Callable, Sequence
 
@@ -150,7 +152,19 @@ def _get_megatron_full_params(
             )
         else:
             params.append(torch.empty(info.shape, dtype=info.dtype, device=accelerator.current_device()))
-    accelerator.synchronize()
+    sync_scope = os.getenv("VIME_DRAFT_SYNC_SCOPE", "device")
+    sync_start = time.perf_counter()
+    if sync_scope == "stream":
+        accelerator.current_stream().synchronize()
+    elif sync_scope == "device":
+        accelerator.synchronize()
+    else:
+        raise ValueError(f"Unknown VIME_DRAFT_SYNC_SCOPE={sync_scope!r}; expected 'device' or 'stream'")
+    if os.getenv("VIME_TRACE_SYNC") == "1":
+        print(
+            f"VIME_SYNC scope={sync_scope} rank={dist.get_rank()} seconds={time.perf_counter() - sync_start:.6f}",
+            flush=True,
+        )
     # broadcast params across pp ranks
     if pp_size > 1:
         handles = []

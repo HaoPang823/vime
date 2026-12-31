@@ -31,6 +31,8 @@ def save_hf_model_to_path(
     progress_desc: str = "Save HF checkpoint",
 ) -> None:
     """Save a Megatron model as an HF safetensors checkpoint."""
+    if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+        return
     path = Path(output_dir)
     hf_checkpoint = Path(args.hf_checkpoint).resolve()
     save_path = path.resolve()

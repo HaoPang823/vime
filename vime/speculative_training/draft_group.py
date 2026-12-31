@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from argparse import Namespace
 from contextlib import contextmanager
@@ -282,6 +283,8 @@ class DraftTrainingLoop:
             )
 
     def should_save(self, rollout_id: int, actor_save_due: bool) -> bool:
+        if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+            return False
         # Every recoverable Actor checkpoint needs a Draft checkpoint for the
         # same round, so an Actor save round always saves the Draft even when
         # the Draft's own save interval would not fire on that round. The
@@ -294,6 +297,8 @@ class DraftTrainingLoop:
         )
 
     def save(self, rollout_id: int) -> None:
+        if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+            return
         with self._time_stage("save"):
             draft_save_results = self._group.save_draft(
                 rollout_id,

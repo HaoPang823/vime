@@ -134,6 +134,8 @@ def _stage_async_save_on_cpu(async_strategy="mcore"):
 
 
 def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, **kwargs):
+    if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+        return
     args = get_args()
     async_strategy = getattr(args, "async_strategy", "mcore")
     stage_on_cpu = args.async_save and args.offload_train

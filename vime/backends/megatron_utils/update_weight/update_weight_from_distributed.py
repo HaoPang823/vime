@@ -113,7 +113,7 @@ class UpdateWeightFromDistributed:
         return self.weight_version if pending is None else pending
 
     def set_external_draft_weights(self, payload: dict[str, Any] | None, draft_version: str | None) -> None:
-        """Stage a CPU Draft state for publication in the next Target update pause."""
+        """Stage a CPU or accelerator-resident Draft state for the next Target update pause."""
         self._external_draft_named_tensors = payload
         self._external_draft_version = None if draft_version is None else str(draft_version)
 
@@ -127,10 +127,13 @@ class UpdateWeightFromDistributed:
         if not isinstance(payload, dict) or not payload.get("named_tensors"):
             return []
         device = accelerator.device(accelerator.current_device())
-        return [
-            (str(name), value.detach().to(device=device, non_blocking=False).contiguous())
-            for name, value in payload["named_tensors"]
-        ]
+        staged = []
+        for name, value in payload["named_tensors"]:
+            tensor = value.detach()
+            if tensor.device != device:
+                tensor = tensor.to(device=device, non_blocking=False)
+            staged.append((str(name), tensor.contiguous()))
+        return staged
 
     @torch.no_grad()
     def update_weights(self, *, resume_generation: bool = True, job=None) -> None:
@@ -171,7 +174,11 @@ class UpdateWeightFromDistributed:
             client.draft = False
             trace = os.getenv("VIME_SEND_TIMERS") == "1" and dist.get_rank() == 0
             started = time.perf_counter()
-            capture = os.getenv("VIME_NSYS_VERSION") == str(next_version) and dist.get_rank() == 0
+            capture = (
+                os.getenv("VIME_NSYS_VERSION") == str(next_version)
+                and dist.get_rank() == 0
+                and accelerator.device_type() == "cuda"
+            )
             if capture:
                 from torch.cuda import profiler
 

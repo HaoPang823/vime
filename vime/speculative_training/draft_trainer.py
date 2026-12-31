@@ -791,10 +791,20 @@ class ExternalDraftTrainer:
         if self.rank != 0 or self.draft_version <= 0:
             return None
         dtype = _publish_dtype(str(self.args.draft_publish_dtype))
+        snapshot_mode = os.getenv("VIME_DRAFT_SNAPSHOT_DEVICE", "cpu").lower()
+        if snapshot_mode == "cpu":
+            snapshot_device = "cpu"
+        elif snapshot_mode == "device":
+            acc = get_accelerator()
+            snapshot_device = str(acc.device(acc.current_device()))
+        else:
+            raise ValueError(
+                f"Unknown VIME_DRAFT_SNAPSHOT_DEVICE={snapshot_mode!r}; expected 'cpu' or 'device'"
+            )
         raw_model = _unwrap_model(self.model)
         exporter = getattr(raw_model, "export_for_vllm", None)
         if callable(exporter):
-            exported = exporter(dtype=dtype, device="cpu")
+            exported = exporter(dtype=dtype, device=snapshot_device)
             named_tensors = list(exported.items()) if isinstance(exported, dict) else list(exported)
         else:
             extra = self._alg.extra_published_params
@@ -826,7 +836,10 @@ class ExternalDraftTrainer:
                 tensor_dtype = self._alg.published_dtype(name, dtype)
             else:
                 tensor_dtype = dtype
-            normalized_tensors.append((name, tensor.detach().to(device="cpu", dtype=tensor_dtype).contiguous()))
+            normalized = tensor.detach().to(device=snapshot_device, dtype=tensor_dtype)
+            if snapshot_device != "cpu":
+                normalized = normalized.clone()
+            normalized_tensors.append((name, normalized.contiguous()))
         if not normalized_tensors:
             raise RuntimeError("Draft publication snapshot is empty")
         if self._alg.order_published_tensors is not None:
@@ -840,6 +853,8 @@ class ExternalDraftTrainer:
         }
 
     def save_checkpoint(self, rollout_id: int) -> str | None:
+        if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+            return None
         checkpoint_path = getattr(self.args, "draft_checkpoint_path", None)
         if self.rank != 0 or not checkpoint_path:
             return None
@@ -872,6 +887,8 @@ class ExternalDraftTrainer:
     def export_hf_model(self, rollout_id: int) -> str | None:
         """Export the trained DSpark model as a reloadable HuggingFace directory."""
 
+        if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+            return None
         export_template = getattr(self.args, "draft_save_hf", None)
         if self.rank != 0 or not export_template:
             return None

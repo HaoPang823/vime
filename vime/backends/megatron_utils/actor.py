@@ -689,6 +689,8 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only:
             return
+        if os.getenv("VIME_NO_CHECKPOINT_SAVE", "").lower() in {"1", "true", "yes", "on"}:
+            return
 
         # torch dist may trigger nccl communication during saving.
         if self.args.offload_train:

@@ -1,6 +1,8 @@
 """External Draft state and Ray methods hosted by the Megatron Actor."""
 
 import logging
+import os
+from dataclasses import dataclass
 
 import ray
 import torch
@@ -9,12 +11,20 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class LocalDraftSnapshot:
+    """Tensor-free receipt for a snapshot retained on Actor rank zero."""
+
+    version: str
+
+
 class ExternalDraftActorMixin:
     """All TP ranks join exports. Only global rank zero owns the Draft trainer."""
 
     def _init_external_draft(self, loaded_rollout_id):
         self._pending_external_draft_weights = None
         self._pending_external_draft_version = None
+        self._local_draft_snapshot = None
         self._draft_feature_payloads = []
         self._draft_feature_collection_ran = False
         self._draft_target_cache = {}
@@ -61,8 +71,17 @@ class ExternalDraftActorMixin:
 
     def set_external_draft_weights(self, weights, draft_version: str | None) -> None:
         """Stage a Draft publish snapshot for the next Target weight update."""
+        pending_version = None if draft_version is None else str(draft_version)
+        if isinstance(weights, LocalDraftSnapshot):
+            if dist.get_rank() != 0:
+                raise RuntimeError("Local Draft snapshot receipt is only valid on Actor rank zero")
+            snapshot = self._local_draft_snapshot
+            if snapshot is None or str(snapshot.get("draft_version")) != weights.version:
+                raise RuntimeError("Staged local Draft snapshot is missing or stale")
+            self._local_draft_snapshot = None
+            weights = snapshot
         self._pending_external_draft_weights = weights if dist.get_rank() == 0 else None
-        self._pending_external_draft_version = None if draft_version is None else str(draft_version)
+        self._pending_external_draft_version = pending_version
 
     def _require_external_draft_trainer(self):
         if dist.get_rank() != 0 or self.external_draft_trainer is None:
@@ -116,9 +135,14 @@ class ExternalDraftActorMixin:
         return self._require_external_draft_trainer().train(rollout_id)
 
     def prepare_external_draft_publish_snapshot(self):
-        """Export trained Draft tensors through Ray's object store."""
+        """Prepare the Draft snapshot for serial Target publication."""
         snapshot = self._require_external_draft_trainer().prepare_publish_snapshot()
-        return None if snapshot is None else ray.put(snapshot)
+        if snapshot is None:
+            return None
+        if os.getenv("VIME_DRAFT_LOCAL_SERIAL_SNAPSHOT", "0").lower() in {"1", "true", "yes", "on"}:
+            self._local_draft_snapshot = snapshot
+            return LocalDraftSnapshot(version=str(snapshot["draft_version"]))
+        return ray.put(snapshot)
 
     def save_external_draft(self, rollout_id: int):
         """Checkpoint the Draft state owned by Actor rank zero."""
