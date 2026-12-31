@@ -44,6 +44,7 @@ def _full_param_shape(info: ParamInfo) -> list[int]:
 class HfWeightIteratorDirect:
     def __init__(self, args, model, model_name, quantization_config, transform_ue8m0=False):
         self.args = args
+        self.sync_bucket_stream_only = False
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
@@ -71,6 +72,7 @@ class HfWeightIteratorDirect:
                 megatron_local_weights,
                 self.args.update_weight_buffer_size,
                 self.ep_broadcast_src_rank_map,
+                stream_only=self.sync_bucket_stream_only,
             )
             if should_convert_chunk is None or should_convert_chunk(chunk_idx):
                 hf_named_tensors = self._convert_to_hf_named_tensors(
@@ -135,6 +137,8 @@ def _get_megatron_full_params(
     megatron_local_weights,
     broadcast_buffer_size: int,
     ep_broadcast_src_rank_map: dict[int, int],
+    *,
+    stream_only: bool = False,
 ) -> Sequence[torch.Tensor]:
     pp_size = mpu.get_pipeline_model_parallel_world_size()
     ep_size = mpu.get_expert_model_parallel_world_size()
@@ -150,7 +154,11 @@ def _get_megatron_full_params(
             )
         else:
             params.append(torch.empty(info.shape, dtype=info.dtype, device=accelerator.current_device()))
-    accelerator.synchronize()
+    if stream_only:
+        # Wait for this bucket's copies without draining the Draft stream.
+        torch.cuda.current_stream().synchronize()
+    else:
+        accelerator.synchronize()
     # broadcast params across pp ranks
     if pp_size > 1:
         handles = []

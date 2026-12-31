@@ -125,18 +125,7 @@ class RayTrainGroup:
         self._actor_handlers = []
         master_addr, master_port = None, None
         for rank in range(world_size):
-            profile = {}
-            if rank == 0 and self.role == "actor" and os.getenv("VIME_NSYS_VERSION"):
-                env = copy.deepcopy(actor_options["runtime_env"])
-                env["env_vars"]["VIME_NSYS_VERSION"] = os.environ["VIME_NSYS_VERSION"]
-                env["nsight"] = {
-                    "t": "cuda,nvtx", "sample": "none", "cpuctxsw": "none",
-                    "capture-range": "cudaProfilerApi", "capture-range-end": "stop",
-                    "o": "draft_%p",
-                }
-                profile = {"runtime_env": env}
             actor = TrainRayActor.options(
-                **profile,
                 num_cpus=num_gpus_per_actor,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
@@ -160,7 +149,7 @@ class RayTrainGroup:
                 setattr(self.args, name, value)
             self._disk_weight_version = configuration["update_weight_start_version"]
 
-    def async_train(self, rollout_id, rollout_data_ref, external_data=None):
+    def async_train(self, rollout_id, rollout_data_ref, external_data=None, *, local_draft=False):
         """Do one rollout training. Returns a list of Ray refs (one per worker).
 
         For critics, each ref resolves to ``{"values": [cpu tensors...]}`` (or ``{}``
@@ -170,14 +159,15 @@ class RayTrainGroup:
         ``external_data`` may be a list (one item per worker) or a single dict
         broadcast to all workers.
         """
+        options = {"local_draft": True} if local_draft else {}
         if isinstance(external_data, list):
             assert len(external_data) == len(self._actor_handlers)
             return [
-                actor.train.remote(rollout_id, rollout_data_ref, external_data=ed)
+                actor.train.remote(rollout_id, rollout_data_ref, external_data=ed, **options)
                 for actor, ed in zip(self._actor_handlers, external_data, strict=False)
             ]
         return [
-            actor.train.remote(rollout_id, rollout_data_ref, external_data=external_data)
+            actor.train.remote(rollout_id, rollout_data_ref, external_data=external_data, **options)
             for actor in self._actor_handlers
         ]
 

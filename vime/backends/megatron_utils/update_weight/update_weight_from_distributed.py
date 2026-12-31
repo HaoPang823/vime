@@ -1,6 +1,4 @@
-import os
 import socket
-import time
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
@@ -113,7 +111,7 @@ class UpdateWeightFromDistributed:
         return self.weight_version if pending is None else pending
 
     def set_external_draft_weights(self, payload: dict[str, Any] | None, draft_version: str | None) -> None:
-        """Stage a CPU Draft state for publication in the next Target update pause."""
+        """Stage a CPU or device-local Draft state for publication in the next Target update pause."""
         self._external_draft_named_tensors = payload
         self._external_draft_version = None if draft_version is None else str(draft_version)
 
@@ -127,10 +125,13 @@ class UpdateWeightFromDistributed:
         if not isinstance(payload, dict) or not payload.get("named_tensors"):
             return []
         device = accelerator.device(accelerator.current_device())
-        return [
-            (str(name), value.detach().to(device=device, non_blocking=False).contiguous())
-            for name, value in payload["named_tensors"]
-        ]
+        tensors = []
+        for name, value in payload["named_tensors"]:
+            if value.is_cuda:
+                # Allocated on the Draft stream, consumed on the sender stream.
+                value.record_stream(torch.cuda.current_stream(value.device))
+            tensors.append((str(name), value.detach().to(device=device, non_blocking=False).contiguous()))
+        return tensors
 
     @torch.no_grad()
     def update_weights(self, *, resume_generation: bool = True, job=None) -> None:
@@ -169,31 +170,22 @@ class UpdateWeightFromDistributed:
         try:
             client = self._trainer.client
             client.draft = False
-            trace = os.getenv("VIME_SEND_TIMERS") == "1" and dist.get_rank() == 0
-            started = time.perf_counter()
-            capture = os.getenv("VIME_NSYS_VERSION") == str(next_version) and dist.get_rank() == 0
-            if capture:
-                from torch.cuda import profiler
-
-                profiler.start()
-            try:
-                if job is None:
-                    if capture:
-                        with torch.cuda.nvtx.range("VIME/target_send"):
-                            self._trainer.send_weights()
-                    else:
-                        self._trainer.send_weights()
-                    if trace:
-                        print(f"VIME_SEND version={next_version} target_s={time.perf_counter()-started:.6f}", flush=True)
-                else:
+            if job is None:
+                self._trainer.send_weights()
+            else:
+                iterator = self._source.iterator
+                previous = iterator.sync_bucket_stream_only
+                try:
+                    if dist.get_rank() == 0:
+                        # Complete Actor producers once before starting the Draft lane.
+                        torch.cuda.synchronize()
+                        iterator.sync_bucket_stream_only = True
                     payload, version = job.run(self._trainer.send_weights, get_gloo_group(), self.weight_version)
-                    self.set_external_draft_weights(payload, version)
-                    external_draft_pending = version is not None
-
-            finally:
-                if capture:
-                    profiler.stop()
-                    print(f"VIME_NSYS captured publish version={next_version}", flush=True)
+                finally:
+                    iterator.sync_bucket_stream_only = previous
+                self.set_external_draft_weights(payload, version)
+                del payload
+                external_draft_pending = version is not None
 
             if external_draft_pending:
                 # One full draft round through the trainer: client.draft routes
@@ -202,14 +194,7 @@ class UpdateWeightFromDistributed:
                 try:
                     self._source.draft = True
                     client.draft = True
-                    if job is None:
-                        started = time.perf_counter()
-                        self._trainer.send_weights()
-                        if trace:
-                            elapsed = time.perf_counter() - started
-                            print(f"VIME_SEND version={next_version} draft_s={elapsed:.6f}", flush=True)
-                    else:
-                        job.publish(self._trainer.send_weights)
+                    self._trainer.send_weights()
                 finally:
                     self._source.draft = False
                     client.draft = False

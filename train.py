@@ -66,37 +66,36 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
             actor_model.create()
 
         actor_trains = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
+        actor_save_due = should_run_periodic_action(
+            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+        )
+        overlap = (
+            actor_trains
+            and draft_loop is not None
+            and os.getenv("VIME_DRAFT_OVERLAP") == "1"
+            and not args.offload_train
+            and not release_train
+            and not draft_loop.should_save(rollout_id, actor_save_due)
+            and draft_loop.can_overlap(rollout_id)
+        )
+        options = {"local_draft": True} if overlap else {}
         actor_train_results = None
         if args.use_critic:
             value_refs = critic_model.async_train(rollout_id, rollout_data_ref)
             if actor_trains:
                 actor_train_results = ray.get(
-                    actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs)
+                    actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs, **options)
                 )
             else:
                 ray.get(value_refs)
         else:
-            actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref, **options))
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
         ray.get(rollout_manager.training_completed.remote(rollout_id))
 
-        overlap = False
-        actor_save_due = should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        )
-        # Draft stages: train.py only sequences them; interval decisions,
-        # snapshot bookkeeping, timing and metric reporting live in
-        # DraftTrainingLoop.
         if draft_loop is not None and actor_trains and actor_train_results is not None:
-            overlap = (
-                os.getenv("VIME_DRAFT_OVERLAP") == "1"
-                and not args.offload_train
-                and not release_train
-                and not draft_loop.should_save(rollout_id, actor_save_due)
-                and draft_loop.can_overlap(rollout_id)
-            )
             if not overlap:
                 draft_loop.collect(rollout_id, actor_train_results)
             if not overlap and draft_loop.should_train(rollout_id):

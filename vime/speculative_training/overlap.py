@@ -1,8 +1,6 @@
 """One synchronous rollout, two independent lanes, one publication barrier."""
 
-import os
 import time
-from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -18,15 +16,18 @@ class DraftJob:
 
     def _measure(self, name, fn):
         start = time.perf_counter()
-        label = "VIME/" + name
-        with torch.cuda.nvtx.range(label) if os.getenv("VIME_NSYS_VERSION") else nullcontext():
-            value = fn()
+        value = fn()
         self.report["seconds"][name] = time.perf_counter() - start
         return value
 
     def _produce(self, current_version, device, ready):
         # All Ray dependencies are from completed Actor calls. Never wait for
         # another method on this same Actor, or issue TP collectives here.
+        from .actor import LocalDraftBatch
+
+        receipt = self.inputs[1]
+        if not isinstance(receipt, LocalDraftBatch) or receipt.rollout_id != self.rollout_id:
+            raise RuntimeError("Missing or stale rank-zero Draft batch")
         trainer = self.actor.external_draft_trainer
         if trainer.world_size != 1 or trainer.device_type != "cuda":
             raise RuntimeError("Draft overlap requires a single CUDA trainer")
@@ -51,9 +52,11 @@ class DraftJob:
             self.report["train"] = self._measure("train", lambda: trainer.train(self.rollout_id))
         if trainer.draft_version <= max(0, trainer.published_draft_version):
             return None
-        snapshot = self._measure("prepare", trainer.prepare_publish_snapshot)
+        snapshot = self._measure("prepare", lambda: trainer.prepare_publish_snapshot(device=trainer.device))
         if not snapshot or not snapshot["named_tensors"] or int(snapshot["draft_version"]) != trainer.draft_version:
             raise RuntimeError("Missing or mismatched Draft snapshot")
+        if snapshot["trained_against_target_version"] != self.inputs[2]:
+            raise RuntimeError("Draft snapshot does not match the Actor version")
         return snapshot
 
     def _start(self, pool, version):
@@ -73,10 +76,10 @@ class DraftJob:
                     future = self._start(pool, version)
                 except Exception as exc:
                     packet[1] = repr(exc)
-            self._measure("target_send", send_target)
+            send_target()
             if rank == 0 and packet[1] is None:
                 try:
-                    snapshot = self._measure("join_wait", future.result)
+                    snapshot = future.result()
                     packet[0] = snapshot["draft_version"] if snapshot is not None else None
                 except Exception as exc:
                     packet[1] = repr(exc)
@@ -85,6 +88,3 @@ class DraftJob:
             raise RuntimeError(f"Draft overlap failed at rollout {self.rollout_id}: {packet[1]}")
         self.report["version"] = packet[0]
         return snapshot, packet[0]
-
-    def publish(self, send_draft):
-        self._measure("draft_send", send_draft)

@@ -248,7 +248,6 @@ class DraftTrainingLoop:
         self._stage_seconds.update(report["seconds"])
         for stage in ("collect", "train"):
             _log_draft_result(self._args, rollout_id, stage, report[stage])
-        logger.info("Draft overlap rollout=%s %s", rollout_id, report)
         version = report["version"]
         if version is not None:
             self._group.trained_draft_version = int(version)

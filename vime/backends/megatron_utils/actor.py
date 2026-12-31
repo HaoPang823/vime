@@ -424,7 +424,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
             if collector is not None:
                 collector.close()
 
-    def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None):
+    def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None, *, local_draft=False):
         if self.args.debug_rollout_only:
             return None
 
@@ -437,7 +437,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)
         else:
-            result = self.train_actor(rollout_id, rollout_data, external_data=external_data)
+            result = self.train_actor(rollout_id, rollout_data, external_data=external_data, local_draft=local_draft)
 
         if self.args.offload_train:
             del rollout_data
@@ -473,7 +473,7 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
             return {"values": tensors_to_cpu(rollout_data["values"])}
         return {}
 
-    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None):
+    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None, *, local_draft=False):
         # Create data iterator for log_probs and train.
         data_iterator = get_data_iterator(rollout_data)
         num_microbatches = rollout_data["num_microbatches"]
@@ -594,7 +594,11 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                 )
             if collect_draft_features:
                 # Both targets must match the pre-update hidden states, even when collected in train().
-                draft_target_head_ref, draft_target_embedding_ref = self._export_draft_targets()
+                if local_draft:
+                    self._stage_local_draft_targets()
+                    draft_target_head_ref = draft_target_embedding_ref = None
+                else:
+                    draft_target_head_ref, draft_target_embedding_ref = self._export_draft_targets()
 
             if self.args.compute_advantages_and_returns:
                 compute_advantages_and_returns(self.args, rollout_data)
@@ -646,6 +650,8 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
                 if captured:
                     rollout_data["log_probs"] = [captured[pos] for pos in rollout_data["partition"]]
 
+            if local_draft and collect_draft_features and dist.get_rank() == 0:
+                draft_target_head_ref = self._stage_local_draft_samples(rollout_id)
             self.prof.step(rollout_id=rollout_id)
 
         train_data_utils.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
@@ -675,7 +681,8 @@ class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
 
         if not collect_draft_features:
             return None
-        feature_ref = ray.put(self._draft_feature_payloads) if self._draft_feature_payloads else None
+        local_owner = local_draft and dist.get_rank() == 0
+        feature_ref = ray.put(self._draft_feature_payloads) if self._draft_feature_payloads and not local_owner else None
         return {
             "draft_features_ref": feature_ref,
             "draft_target_lm_head_ref": draft_target_head_ref,

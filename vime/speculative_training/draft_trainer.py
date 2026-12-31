@@ -787,14 +787,14 @@ class ExternalDraftTrainer:
                 result[name] = loss_metric_sums[name] / loss_metric_totals[name]
         return result
 
-    def prepare_publish_snapshot(self) -> dict[str, Any] | None:
+    def prepare_publish_snapshot(self, *, device="cpu") -> dict[str, Any] | None:
         if self.rank != 0 or self.draft_version <= 0:
             return None
         dtype = _publish_dtype(str(self.args.draft_publish_dtype))
         raw_model = _unwrap_model(self.model)
         exporter = getattr(raw_model, "export_for_vllm", None)
         if callable(exporter):
-            exported = exporter(dtype=dtype, device="cpu")
+            exported = exporter(dtype=dtype, device=device)
             named_tensors = list(exported.items()) if isinstance(exported, dict) else list(exported)
         else:
             extra = self._alg.extra_published_params
@@ -826,7 +826,9 @@ class ExternalDraftTrainer:
                 tensor_dtype = self._alg.published_dtype(name, dtype)
             else:
                 tensor_dtype = dtype
-            normalized_tensors.append((name, tensor.detach().to(device="cpu", dtype=tensor_dtype).contiguous()))
+            # Same-device .to() can alias live optimizer storage.
+            frozen = tensor.detach().to(device=device, dtype=tensor_dtype, copy=torch.device(device).type == "cuda")
+            normalized_tensors.append((name, frozen.contiguous()))
         if not normalized_tensors:
             raise RuntimeError("Draft publication snapshot is empty")
         if self._alg.order_published_tensors is not None:
