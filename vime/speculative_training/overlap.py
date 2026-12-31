@@ -1,6 +1,8 @@
 """One synchronous rollout, two independent lanes, one publication barrier."""
 
+import os
 import time
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -16,7 +18,9 @@ class DraftJob:
 
     def _measure(self, name, fn):
         start = time.perf_counter()
-        value = fn()
+        label = "VIME/" + name
+        with torch.cuda.nvtx.range(label) if os.getenv("VIME_NSYS_VERSION") else nullcontext():
+            value = fn()
         self.report["seconds"][name] = time.perf_counter() - start
         return value
 

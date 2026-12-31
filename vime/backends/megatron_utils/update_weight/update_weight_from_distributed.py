@@ -171,14 +171,29 @@ class UpdateWeightFromDistributed:
             client.draft = False
             trace = os.getenv("VIME_SEND_TIMERS") == "1" and dist.get_rank() == 0
             started = time.perf_counter()
-            if job is None:
-                self._trainer.send_weights()
-                if trace:
-                    print(f"VIME_SEND version={next_version} target_s={time.perf_counter()-started:.6f}", flush=True)
-            else:
-                payload, version = job.run(self._trainer.send_weights, get_gloo_group(), self.weight_version)
-                self.set_external_draft_weights(payload, version)
-                external_draft_pending = version is not None
+            capture = os.getenv("VIME_NSYS_VERSION") == str(next_version) and dist.get_rank() == 0
+            if capture:
+                from torch.cuda import profiler
+
+                profiler.start()
+            try:
+                if job is None:
+                    if capture:
+                        with torch.cuda.nvtx.range("VIME/target_send"):
+                            self._trainer.send_weights()
+                    else:
+                        self._trainer.send_weights()
+                    if trace:
+                        print(f"VIME_SEND version={next_version} target_s={time.perf_counter()-started:.6f}", flush=True)
+                else:
+                    payload, version = job.run(self._trainer.send_weights, get_gloo_group(), self.weight_version)
+                    self.set_external_draft_weights(payload, version)
+                    external_draft_pending = version is not None
+
+            finally:
+                if capture:
+                    profiler.stop()
+                    print(f"VIME_NSYS captured publish version={next_version}", flush=True)
 
             if external_draft_pending:
                 # One full draft round through the trainer: client.draft routes

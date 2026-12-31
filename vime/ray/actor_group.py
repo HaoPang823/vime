@@ -125,7 +125,18 @@ class RayTrainGroup:
         self._actor_handlers = []
         master_addr, master_port = None, None
         for rank in range(world_size):
+            profile = {}
+            if rank == 0 and self.role == "actor" and os.getenv("VIME_NSYS_VERSION"):
+                env = copy.deepcopy(actor_options["runtime_env"])
+                env["env_vars"]["VIME_NSYS_VERSION"] = os.environ["VIME_NSYS_VERSION"]
+                env["nsight"] = {
+                    "t": "cuda,nvtx", "sample": "none", "cpuctxsw": "none",
+                    "capture-range": "cudaProfilerApi", "capture-range-end": "stop",
+                    "o": "draft_%p",
+                }
+                profile = {"runtime_env": env}
             actor = TrainRayActor.options(
+                **profile,
                 num_cpus=num_gpus_per_actor,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
